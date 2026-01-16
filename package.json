@@ -1,0 +1,30 @@
+{
+  "name": "migrate-pipedrive-emails-to-huspot-emails",
+  "version": "1.0.0",
+  "description": "Export email messages from Pipedrive to CSV for CRM migration",
+  "author": "Roman Rodomansky <itspoma@gmail.com>",
+  "license": "MIT",
+  "main": "export-emails-from-pipedrive.js",
+  "scripts": {
+    "start": "node export-emails-from-pipedrive.js"
+  },
+  "keywords": [
+    "pipedrive",
+    "email",
+    "export",
+    "csv",
+    "crm",
+    "migration",
+    "hubspot"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/itspoma/migrate-pipedrive-emails-to-huspot-emails"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "dotenv": "^16.3.1"
+  }
+}
