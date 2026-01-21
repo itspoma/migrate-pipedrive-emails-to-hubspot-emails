@@ -22,11 +22,16 @@ const CHECKPOINT_FILE = path.join(CSV_DIR, '.checkpoint');
 // Specific person IDs to fetch. If empty, fetches all persons.
 const SPECIFIC_PERSON_IDS = [];
 
+// Specific message IDs to fetch. If set, ignores person fetching and only fetches these messages.
+// Set to empty array [] to disable (and use SPECIFIC_PERSON_IDS or fetch all).
+const SPECIFIC_MESSAGE_IDS = [];
+
 /**
  * Makes a GET request to the Pipedrive API.
  * Automatically appends the API token and handles query parameters.
+ * Retries on server errors, rate limits, and JSON parse errors.
  */
-async function pipedriveGet(path, params = {}) {
+async function pipedriveGet(path, params = {}, retries = 5) {
   const url = new URL(`${BASE_URL}${path}`);
   url.searchParams.set('api_token', API_TOKEN);
 
@@ -36,13 +41,54 @@ async function pipedriveGet(path, params = {}) {
     }
   });
 
-  const res = await fetch(url);
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Request failed ${res.status}: ${text}`);
-  }
+  try {
+    const res = await fetch(url);
 
-  return res.json();
+    // Handle non-OK status codes
+    if (!res.ok) {
+      // Retry on Server Errors (5xx) or Rate Limits (429)
+      if ((res.status >= 500 && res.status < 600) || res.status === 429) {
+        throw new Error(`Retryable HTTP Error: ${res.status} ${res.statusText}`);
+      }
+      
+      // Permanent errors (4xx) - throw immediately without retry
+      const text = await res.text();
+      const err = new Error(`Request failed ${res.status}: ${text}`);
+      err.isFatal = true;
+      throw err;
+    }
+
+    // Read text first to safely handle JSON errors
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (parseErr) {
+      throw new Error(`JSON parse error: ${parseErr.message}. Response body: "${text.substring(0, 500)}..."`);
+    }
+
+  } catch (err) {
+    // If explicitly marked as fatal (e.g. 404), do not retry
+    if (err.isFatal) {
+      throw err;
+    }
+
+    if (retries > 0) {
+      const delay = 1000;
+      console.warn(`Request failed: ${err.message}`);
+      console.warn(`  URL: ${url}`);
+      console.warn(`  Retrying in ${delay}ms... (Retries left: ${retries})`);
+      
+      await new Promise(resolve => setTimeout(resolve, delay));
+      return pipedriveGet(path, params, retries - 1);
+    }
+
+    // Final failure
+    console.error(`Final failure for URL: ${url}`);
+    if (err.message.includes('JSON parse error')) {
+      console.error('  Response causing error was logged in exception message.');
+    }
+    throw err;
+  }
 }
 
 /**
@@ -125,6 +171,16 @@ async function fetchAllMailMessagesForPerson(personId) {
   }
 
   return messages;
+}
+
+/**
+ * Fetches a single mail message by its ID.
+ */
+async function fetchMailMessageById(messageId) {
+  const response = await pipedriveGet(`/mailbox/mailMessages/${messageId}`, {
+    include_body: 1
+  });
+  return response.data;
 }
 
 /**
@@ -309,6 +365,43 @@ function initCsvFile(filePath) {
  */
 function appendEmailToCsv(filePath, personId, personName, msg) {
   const data = msg.data || msg;
+
+  // Validation: Check if body is empty or doesn't contain expected class
+  let body = data.body || '';
+  if (!body || !body.includes('pipe-mailbody')) {
+    const hasAttachments = (data.has_real_attachments_flag === 1 || data.has_real_attachments_flag === true);
+
+    if (hasAttachments) {
+      // It's an attachment-only email (or body is missing but attachments exist)
+      const attachmentText = 'Attachments present (details not available)';
+      const placeholderText = `[No Body] Attachments:\n${attachmentText}`;
+      
+      // Construct a fake body so the CSV has content
+      // We add "pipe-mailbody" class so it passes any future checks/regex if needed
+      body = `<div class="pipe-mailbody" style="white-space: pre-wrap;">${placeholderText.replace(/\n/g, '<br>')}</div>`;
+      
+      // Update data object so it's used in CSV generation
+      data.body = body;
+      data.bodyPlainText = placeholderText; // Ensure plain text field is also populated
+      
+      // Update snippet if it's empty
+      if (!data.snippet) {
+        data.snippet = placeholderText;
+      }
+      
+      console.log(`  Message ${data.id}: Body empty, populated with attachments info (has_real_attachments_flag=1).`);
+
+    } else {
+      console.error('Error: Email body missing or invalid format (missing "pipe-mailbody") and no real attachments found.');
+      console.error(`  Person ID: ${personId}`);
+      console.error(`  Person Name: ${personName}`);
+      console.error(`  Message ID: ${data.id}`);
+      console.error(`  Subject: ${data.subject}`);
+      // console.error(`  Data: ${JSON.stringify(data)}`);
+      process.exit(1);
+    }
+  }
+
   const row = [
     escapeCsvField(personId),
     escapeCsvField(personName),
@@ -348,6 +441,53 @@ async function main() {
   
   // Clean up and initialize CSV directory
   initCsvDir(resumeFromBatch);
+
+  if (SPECIFIC_MESSAGE_IDS.length > 0) {
+    console.log(`Fetching specific messages: ${SPECIFIC_MESSAGE_IDS.join(', ')}`);
+    
+    // Initialize CSV file (using batch 1)
+    const csvFile = getCsvFilePath(1);
+    initCsvFile(csvFile);
+
+    let processedCount = 0;
+
+    for (const messageId of SPECIFIC_MESSAGE_IDS) {
+      try {
+        const msg = await fetchMailMessageById(messageId);
+        if (!msg) {
+          console.error(`Message ${messageId} not found`);
+          continue;
+        }
+
+        // Get person details if available
+        let personName = '';
+        const personId = msg.person_id || '';
+        
+        if (personId) {
+          // Check if we already have this person info (could optimize with cache, but simple is fine for now)
+          // For now, just fetch every time to be safe
+          try {
+            const person = await fetchPersonById(personId);
+            if (person) {
+              personName = person.name;
+            }
+          } catch (err) {
+            console.warn(`Could not fetch person ${personId}: ${err.message}`);
+          }
+        }
+
+        appendEmailToCsv(csvFile, personId, personName, msg);
+        console.log(`Saved message ${messageId} to ${csvFile}`);
+        processedCount++;
+      } catch (err) {
+        console.error(`Error fetching message ${messageId}:`, err);
+        // Continue with next message instead of exiting
+      }
+    }
+    
+    console.log(`Done! ${processedCount} emails saved.`);
+    return;
+  }
 
   let persons;
   if (SPECIFIC_PERSON_IDS.length > 0) {
@@ -390,7 +530,30 @@ async function main() {
     
     // Write each email to CSV
     for (const msg of mailMessages) {
-      appendEmailToCsv(currentCsvFile, person.id, person.name, msg);
+      let messageToWrite = msg;
+      
+      // If body is empty/invalid AND we have attachments flag but no attachments data
+      // fetch the full message to get attachment details
+      const body = msg.body || '';
+      const bodyInvalid = !body || !body.includes('pipe-mailbody');
+      const hasRealAttachments = (msg.has_real_attachments_flag === 1 || msg.has_real_attachments_flag === true);
+      
+      // We assume attachments are missing if the array is absent or empty
+      const attachmentsMissing = !msg.attachments || msg.attachments.length === 0;
+
+      if (bodyInvalid && hasRealAttachments && attachmentsMissing) {
+        console.log(`    Fetching full details for message ${msg.id} (body empty, has real attachments)...`);
+        try {
+          const fullMsg = await fetchMailMessageById(msg.id);
+          if (fullMsg) {
+            messageToWrite = fullMsg;
+          }
+        } catch (e) {
+          console.error(`    Failed to fetch full message ${msg.id}:`, e.message);
+        }
+      }
+
+      appendEmailToCsv(currentCsvFile, person.id, person.name, messageToWrite);
     }
     
     totalEmails += mailMessages.length;
